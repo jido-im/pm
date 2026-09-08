@@ -1875,7 +1875,11 @@ function startDependencyDrag(e,sourceId){
 function startDependencyPointer(e,sourceId){
   if(e.button!==0)return;
   e.preventDefault();e.stopPropagation();
+  // 이전 드래그가 브라우저 밖에서 끝나 정리되지 않았으면 먼저 제거한다.
+  document.querySelectorAll('.dependency-drag-layer').forEach(el=>el.remove());
   window._dependencySource=sourceId;
+  const pointerOwner=e.currentTarget;
+  try{pointerOwner.setPointerCapture(e.pointerId);}catch(_err){}
   const start=e.currentTarget.getBoundingClientRect();
   const x1=start.left+start.width/2,y1=start.top+start.height/2;
   const ns='http://www.w3.org/2000/svg';
@@ -1886,6 +1890,8 @@ function startDependencyPointer(e,sourceId){
   svg.appendChild(path);document.body.appendChild(svg);
   let lastTargetId=null;
   function move(ev){
+    // macOS/브라우저가 pointerup을 놓치는 경우 버튼이 풀린 다음 이동에서 정리한다.
+    if(ev.buttons===0){cancel();return;}
     const under=document.elementFromPoint(ev.clientX,ev.clientY);
     const hit=under?.closest?.('.task-link-handle.input,.weekly-link-handle.input');
     const row=under?.closest?.('.task-list-item[data-id]');
@@ -1901,25 +1907,28 @@ function startDependencyPointer(e,sourceId){
     path.setAttribute('d',`M ${x1} ${y1} C ${x1+bend} ${y1}, ${ev.clientX-bend} ${ev.clientY}, ${ev.clientX} ${ev.clientY}`);
   }
   function finish(ev){
-    document.removeEventListener('pointermove',move);
-    document.removeEventListener('pointerup',finish);
-    document.removeEventListener('pointercancel',cancel);
-    document.querySelectorAll('.task-link-handle.input.drag-target,.weekly-link-handle.input.drag-target').forEach(el=>el.classList.remove('drag-target'));
-    document.querySelectorAll('.task-list-item.dependency-drop-target').forEach(el=>el.classList.remove('dependency-drop-target'));
-    svg.remove();
+    cleanup();
     const targetId=lastTargetId;
     if(!targetId){window._dependencySource=null;return;}
     connectDependency(sourceId,targetId);
   }
-  function cancel(){
+  function cleanup(){
     document.removeEventListener('pointermove',move);document.removeEventListener('pointerup',finish);document.removeEventListener('pointercancel',cancel);
+    window.removeEventListener('blur',cancel);
+    pointerOwner.removeEventListener('lostpointercapture',cancel);
+    try{if(pointerOwner.hasPointerCapture(e.pointerId))pointerOwner.releasePointerCapture(e.pointerId);}catch(_err){}
     document.querySelectorAll('.task-link-handle.input.drag-target,.weekly-link-handle.input.drag-target').forEach(el=>el.classList.remove('drag-target'));
     document.querySelectorAll('.task-list-item.dependency-drop-target').forEach(el=>el.classList.remove('dependency-drop-target'));
-    svg.remove();window._dependencySource=null;
+    svg.remove();
+  }
+  function cancel(){
+    cleanup();window._dependencySource=null;
   }
   document.addEventListener('pointermove',move);
   document.addEventListener('pointerup',finish);
   document.addEventListener('pointercancel',cancel);
+  window.addEventListener('blur',cancel);
+  pointerOwner.addEventListener('lostpointercapture',cancel);
   move(e);
 }
 
