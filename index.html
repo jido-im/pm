@@ -912,6 +912,7 @@ let accessToken=sessionStorage.getItem('jido_token')||null;
 let tokenExpiry=parseInt(sessionStorage.getItem('jido_token_expiry')||'0');
 let driveFileId=null,syncTimeout=null;
 let gcalEvents=[];
+let gcalFetchKey='';
 let notionSyncTimer=null;
 let notionWriteTimer=null;
 let notionWriteInFlight=false;
@@ -933,6 +934,8 @@ function getNotionSyncConfig(){
 }
 
 function normalizeNotionId(value){ return String(value||'').replace(/-/g,'').toLowerCase(); }
+function isArchivedProject(p){ return !!p&&(p.notionArchived===true||String(p.notionStage||'').toLowerCase()==='archived'); }
+function activeProjects(){ return projects.filter(p=>!isArchivedProject(p)); }
 function esc(value){
   return String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 }
@@ -1085,8 +1088,9 @@ function mergeNotionData(payload,{preservePmOnly=false}={}){
       local.notionUrl=remote.notionUrl;
       local.notionStage=remote.stage||'';
       local.notionType=remote.type||'';
+      local.notionArchived=String(remote.stage||'').toLowerCase()==='archived'||remote.archived===true;
     }else{
-      local={id:nextProjId++,name:remote.name,icon:remote.type==='Category'?'📁':ICONS[index%ICONS.length],color:COLORS[index%COLORS.length],desc:'',parentId:null,notionId:remote.notionId,notionUrl:remote.notionUrl,notionStage:remote.stage||'',notionType:remote.type||''};
+      local={id:nextProjId++,name:remote.name,icon:remote.type==='Category'?'📁':ICONS[index%ICONS.length],color:COLORS[index%COLORS.length],desc:'',parentId:null,notionId:remote.notionId,notionUrl:remote.notionUrl,notionStage:remote.stage||'',notionType:remote.type||'',notionArchived:String(remote.stage||'').toLowerCase()==='archived'||remote.archived===true};
       projects.push(local);
     }
     projectIds.set(notionId,local.id);
@@ -1149,19 +1153,16 @@ function mergeNotionData(payload,{preservePmOnly=false}={}){
     if(!preservePmOnly||remote.notionDependencyId)local.dependsOn=dependsOn!==local.id?dependsOn:null;
   });
 
-  const incomingTaskIds=new Set(incomingTasks.map(t=>normalizeNotionId(t.notionId)));
-  const removedTaskIds=tasks.filter(t=>t.notionId&&!incomingTaskIds.has(normalizeNotionId(t.notionId))).map(t=>t.id);
-  if(removedTaskIds.length){
-    tasks=tasks.filter(t=>!removedTaskIds.includes(t.id));
-    tasks.forEach(t=>{if(removedTaskIds.includes(t.parentId))t.parentId=null;if(removedTaskIds.includes(t.dependsOn))t.dependsOn=null;});
-    timeLogs=timeLogs.filter(log=>!removedTaskIds.includes(log.taskId));
-  }
+  // A sync response can omit archived or temporarily unavailable records.
+  // Never delete local tasks/time blocks just because they are absent remotely.
   const incomingProjectIds=new Set(incomingProjects.map(p=>normalizeNotionId(p.notionId)));
-  const removedProjectIds=projects.filter(p=>p.notionId&&!incomingProjectIds.has(normalizeNotionId(p.notionId))).map(p=>p.id);
-  if(removedProjectIds.length){
-    projects=projects.filter(p=>!removedProjectIds.includes(p.id));
-    tasks.forEach(t=>{if(removedProjectIds.includes(t.projId))t.projId=null;});
-  }
+  projects.forEach(p=>{
+    if(p.notionId&&!incomingProjectIds.has(normalizeNotionId(p.notionId))){
+      p.notionArchived=true;
+      p.notionStage='Archived';
+    }
+  });
+  if(selProjId!==null&&isArchivedProject(projects.find(p=>p.id===selProjId)))selProjId=null;
 }
 
 async function syncFromNotion({silent=false}={}){
@@ -1298,7 +1299,7 @@ function _refreshToken(){
     client_id:CLIENT_ID, scope:SCOPES,
     login_hint:hint, prompt:'',
     callback:(res)=>{
-      if(res.access_token){ accessToken=res.access_token; setSyncStatus('ok','동기화 완료'); setTimeout(()=>_refreshToken(),45*60*1000); }
+      if(res.access_token){ accessToken=res.access_token; setSyncStatus('ok','동기화 완료'); fetchGcalEvents({force:true,quiet:true}); setTimeout(()=>_refreshToken(),45*60*1000); }
     }
   });
   client.requestAccessToken();
@@ -1317,14 +1318,22 @@ function signIn(){
   }}).requestAccessToken();
 }
 function signOut(){accessToken=null;driveFileId=null;sessionStorage.removeItem('jido_token');localStorage.removeItem('jido_login_hint');document.getElementById('btn-signin').style.display='';document.getElementById('btn-signout').style.display='none';document.getElementById('btn-migrate').style.display='none';setSyncStatus('','로그인 필요');showToast('로그아웃');}
-async function fetchGcalEvents(){
+function visibleCalendarRange(){
+  const starts=[new Date(calYear,calMonth,1),new Date(dailyDate),new Date(monthlyYear,monthlyMonth,1),getWeekDates()[0]];
+  const ends=[new Date(calYear,calMonth+1,0,23,59,59),new Date(dailyDate),new Date(monthlyYear,monthlyMonth+1,0,23,59,59),getWeekDates()[6]];
+  const start=new Date(Math.min(...starts.map(d=>d.getTime()))); start.setDate(start.getDate()-7); start.setHours(0,0,0,0);
+  const end=new Date(Math.max(...ends.map(d=>d.getTime()))); end.setDate(end.getDate()+8); end.setHours(0,0,0,0);
+  return{start,end};
+}
+async function fetchGcalEvents({force=false,quiet=false}={}){
   if(!accessToken) return;
   try{
-    // 이번달 시작~끝
-    const now=new Date();
-    const y=now.getFullYear(), m=now.getMonth();
-    const tMin=encodeURIComponent(new Date(y,m,1).toISOString());
-    const tMax=encodeURIComponent(new Date(y,m+1,0,23,59,59).toISOString());
+    // 현재 데일리·위클리·월간 화면을 모두 포함하는 범위를 불러온다.
+    const range=visibleCalendarRange();
+    const nextKey=range.start.toISOString()+'|'+range.end.toISOString();
+    if(!force&&nextKey===gcalFetchKey)return;
+    const tMin=encodeURIComponent(range.start.toISOString());
+    const tMax=encodeURIComponent(range.end.toISOString());
 
     // 1. 모든 캘린더 목록 가져오기
     const calListRes=await fetch(
@@ -1349,22 +1358,29 @@ async function fetchGcalEvents(){
       calendars.map(cal=>
         fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(cal.id)}/events?timeMin=${tMin}&timeMax=${tMax}&singleEvents=true&orderBy=startTime&maxResults=250`,
           {headers:{Authorization:'Bearer '+accessToken}}
-        ).then(r=>r.json()).then(d=>(d.items||[]).map(e=>({
-          ...e,
-          _calId:cal.id,
-          _calName:cal.summary,
-          _calColor:cal.backgroundColor||'#4285f4'
-        })))
+        ).then(async r=>{
+          const d=await r.json().catch(()=>({}));
+          if(!r.ok)throw new Error(d.error?.message||`캘린더 불러오기 실패 (${r.status})`);
+          return(d.items||[]).map(e=>({
+            ...e,
+            _calId:cal.id,
+            _calName:cal.summary,
+            _calColor:cal.backgroundColor||'#4285f4'
+          }));
+        })
       )
     );
+    const successful=results.filter(r=>r.status==='fulfilled');
+    if(calendars.length&&!successful.length)throw new Error('Google Calendar 권한 또는 API 설정을 확인해주세요');
 
     // 3. 합치기
     gcalEvents=results
       .filter(r=>r.status==='fulfilled')
       .flatMap(r=>r.value)
       .filter(e=>e.start&&(e.start.dateTime||e.start.date));
+    gcalFetchKey=nextKey;
 
-    showToast('Google 캘린더 불러옴 ('+gcalEvents.length+'개 / '+calendars.length+'개 캘린더)');
+    if(!quiet)showToast('Google 캘린더 불러옴 ('+gcalEvents.length+'개 / '+calendars.length+'개 캘린더)');
     renderAll();
   }catch(e){
     console.warn('GCal fetch failed',e);
@@ -1589,7 +1605,7 @@ function renderAll(){renderProjFilter();renderStats();renderBoard();renderTree()
 
 // ── Proj Filter ───────────────────────────────────────────
 function renderProjFilter(){
-  const roots=sortProjects(projects.filter(p=>!p.parentId));
+  const roots=sortProjects(activeProjects().filter(p=>!p.parentId));
   let activeRoot=null;
   if(selProjId!==null){
     activeRoot=projects.find(p=>p.id===selProjId)||null;
@@ -1701,7 +1717,7 @@ function renderUnassignedPanel(){
 function renderProjectWorkspace(){
   const workspace=document.getElementById('project-workspace');
   if(!workspace)return;
-  const roots=sortProjects(projects.filter(p=>!p.parentId));
+  const roots=sortProjects(activeProjects().filter(p=>!p.parentId));
   if(!roots.length){workspace.innerHTML='<div style="font-size:13px;color:var(--text3);padding:30px;text-align:center;border:1px dashed var(--border2);border-radius:14px">프로젝트가 없어요</div>';return;}
   workspace.innerHTML=roots.map(root=>{
     const ids=[root.id,...projAllDescendantProjects(root.id).map(p=>p.id)];
@@ -2062,7 +2078,7 @@ function renderProjTreePanel(){
   const wrap=document.getElementById('proj-tree-wrap');
   if(!wrap) return;
   wrap.innerHTML='';
-  const tops=sortProjects(projects.filter(p=>!p.parentId));
+  const tops=sortProjects(activeProjects().filter(p=>!p.parentId));
   if(tops.length===0){
     wrap.innerHTML='<div style="font-size:12px;color:var(--text3);padding:10px 0">프로젝트가 없어요</div>';
     return;
@@ -2225,7 +2241,7 @@ function changeMonth(d){
   if(calMonth>11){calMonth=0;calYear++;}
   if(calMonth<0){calMonth=11;calYear--;}
   // re-fetch gcal for new month if logged in
-  if(accessToken) fetchGcalEvents(); else renderCal();
+  if(accessToken) fetchGcalEvents({quiet:true}); else renderCal();
 }
 
 // ── Daily & Weekly ──────────────────────────────────────────
@@ -2239,10 +2255,10 @@ function dailyDateStr(d){
 }
 function taskScheduleDate(t){return t.scheduledDate||((t.startHour!==undefined&&t.startHour!==null&&t.startHour!=='')?(t.due||''):'');}
 function weekMondayForDate(value){const d=new Date(value);const offset=(d.getDay()+6)%7;d.setDate(d.getDate()-offset);return dailyDateStr(d);}
-function changeDailyDate(d){ dailyDate=new Date(dailyDate); dailyDate.setDate(dailyDate.getDate()+d); dailyDate.setHours(0,0,0,0); renderDaily(); }
-function goToday(){ dailyDate=new Date(); dailyDate.setHours(0,0,0,0); renderDaily(); }
-function changeWeek(d){ weekOffset+=d; renderWeekly(); }
-function goWeekToday(){ weekOffset=0; renderWeekly(); }
+function changeDailyDate(d){ dailyDate=new Date(dailyDate); dailyDate.setDate(dailyDate.getDate()+d); dailyDate.setHours(0,0,0,0); renderDaily(); if(accessToken)fetchGcalEvents({quiet:true}); }
+function goToday(){ dailyDate=new Date(); dailyDate.setHours(0,0,0,0); renderDaily(); if(accessToken)fetchGcalEvents({quiet:true}); }
+function changeWeek(d){ weekOffset+=d; renderWeekly(); if(accessToken)fetchGcalEvents({quiet:true}); }
+function goWeekToday(){ weekOffset=0; renderWeekly(); if(accessToken)fetchGcalEvents({quiet:true}); }
 
 function fmtHM(h,m){ return String(h).padStart(2,'0')+':'+String(m||0).padStart(2,'0'); }
 function slotToMins(slot){ return slot*30; } // slot index → minutes from midnight
@@ -2372,7 +2388,7 @@ function renderDailyTodo(dayTasks, remainingTasks=[]){
   function makeTodoItemHtml(t, extra=''){
     const scheduled=t.startHour!==undefined&&t.startHour!==null&&t.startHour!=='';
     const timeStr=scheduled?fmtHM(t.startHour,t.startMin||0):'';
-    const projBtns=projects.map(p=>`<div class="todo-swipe-proj" style="background:${p.color}" onclick="assignProj(event,${t.id},${p.id})">${p.icon}</div>`).join('');
+    const projBtns=activeProjects().map(p=>`<div class="todo-swipe-proj" style="background:${p.color}" onclick="assignProj(event,${t.id},${p.id})">${p.icon}</div>`).join('');
     return `<div class="todo-item${scheduled?' scheduled':''}${extra?' '+extra:''}" data-id="${t.id}" draggable="true"
       ondragstart="onTodoDragStart(event,${t.id})">
       <div class="todo-swipe-right" id="swipe-right-${t.id}">${projBtns}</div>
@@ -3146,7 +3162,7 @@ function renderWeekly(preserveScroll=false){
   const wList=document.getElementById('weekly-todo-list');
 
   function makeWeeklyTodoItem(t, extra=''){
-    const projBtns=projects.map(p=>`<div class="todo-swipe-proj" style="background:${p.color}" onclick="assignProj(event,${t.id},${p.id})">${p.icon}</div>`).join('');
+    const projBtns=activeProjects().map(p=>`<div class="todo-swipe-proj" style="background:${p.color}" onclick="assignProj(event,${t.id},${p.id})">${p.icon}</div>`).join('');
     const isRemaining=extra==='remaining';
     const isCompleted=extra==='completed';
     const scheduleDate=taskScheduleDate(t);
@@ -3764,8 +3780,8 @@ function handleWeeklyDrop(e, cell){
 
 // ── Report ────────────────────────────────────────────────
 let monthlyYear=new Date().getFullYear(), monthlyMonth=new Date().getMonth();
-function changeMonthlyMonth(d){monthlyMonth+=d;if(monthlyMonth>11){monthlyMonth=0;monthlyYear++;}if(monthlyMonth<0){monthlyMonth=11;monthlyYear--;}renderMonthly();}
-function goMonthlyToday(){monthlyYear=new Date().getFullYear();monthlyMonth=new Date().getMonth();renderMonthly();}
+function changeMonthlyMonth(d){monthlyMonth+=d;if(monthlyMonth>11){monthlyMonth=0;monthlyYear++;}if(monthlyMonth<0){monthlyMonth=11;monthlyYear--;}renderMonthly();if(accessToken)fetchGcalEvents({quiet:true});}
+function goMonthlyToday(){monthlyYear=new Date().getFullYear();monthlyMonth=new Date().getMonth();renderMonthly();if(accessToken)fetchGcalEvents({quiet:true});}
 
 function renderMonthly(){
   const MONTHS=['1월','2월','3월','4월','5월','6월','7월','8월','9월','10월','11월','12월'];
@@ -3852,7 +3868,7 @@ function renderReport(){
   // ── 디렉토리 필터: 상위 번호를 먼저, 하위 항목은 선택한 그룹 안에서만 표시 ──
   const projFilterEl=document.getElementById('report-proj-filter');
   if(projFilterEl){
-    const roots=projects.filter(p=>!p.parentId);
+    const roots=activeProjects().filter(p=>!p.parentId);
     function rootForProject(id){
       let p=projects.find(x=>x.id===id);
       while(p&&p.parentId) p=projects.find(x=>x.id===p.parentId);
@@ -3870,7 +3886,7 @@ function renderReport(){
     const subFilterEl=document.getElementById('report-proj-subfilter');
     if(subFilterEl){
       function subChips(parentId,depth){
-        return projects.filter(p=>p.parentId===parentId).map(p=>{
+        return activeProjects().filter(p=>p.parentId===parentId).map(p=>{
           const disp=getProjDisplay(p.id);
           const active=reportProjFilter===p.id;
           return`<button class="pchip" onclick="setReportProjFilter(${p.id})" style="${active?'border-width:2px;border-color:'+disp.color+';font-weight:700;color:'+disp.color:''}">${depth?'↳ ':''}${esc(p.name)}</button>`+subChips(p.id,depth+1);
@@ -3919,7 +3935,7 @@ function renderReport(){
     const children=projChildProjects(reportProjFilter);
     summaryProjects=[selP,...children].filter(Boolean);
   } else {
-    summaryProjects=projects.filter(p=>!p.parentId);
+    summaryProjects=activeProjects().filter(p=>!p.parentId);
   }
   const pd=summaryProjects.map(p=>{
     const allProjIds=[p.id,...projAllDescendantProjects(p.id).map(c=>c.id)];
@@ -3989,7 +4005,7 @@ function renderReport(){
   // 프로젝트 필터: 선택된 프로젝트부터 트리 시작
   const treeRootProjects=reportProjFilter!==null
     ? projects.filter(p=>p.id===reportProjFilter)
-    : projects.filter(p=>!p.parentId);
+    : activeProjects().filter(p=>!p.parentId);
 
   let treeHtml='';
   treeRootProjects.forEach(p=>{
@@ -4116,7 +4132,7 @@ function openPanel(id){
 
   // populate project select
   const sel=document.getElementById('sp-proj');
-  sel.innerHTML=projects.map(p=>`<option value="${p.id}">${esc(p.icon)} ${esc(p.name)}</option>`).join('');
+  sel.innerHTML=activeProjects().map(p=>`<option value="${p.id}">${esc(p.icon)} ${esc(p.name)}</option>`).join('');
 
   document.getElementById('sp-title').value=t.name;
   sel.value=t.projId;
@@ -4329,7 +4345,7 @@ function projectTypeBadge(p){
   const label=p.notionType==='Category'?'분류':'프로젝트';
   return`<span class="proj-type-badge ${cls}">${label}</span>`;
 }
-function projChildProjects(parentId){ return sortProjects(projects.filter(p=>p.parentId===parentId)); }
+function projChildProjects(parentId){ return sortProjects(activeProjects().filter(p=>p.parentId===parentId)); }
 function projAllDescendantProjects(id){
   let res=[];
   projChildProjects(id).forEach(c=>{ res.push(c); res=res.concat(projAllDescendantProjects(c.id)); });
@@ -4361,7 +4377,7 @@ function buildParentProjOptions(excludeId=null){
   const excludeIds=excludeId?[excludeId,...projAllDescendantProjects(excludeId).map(p=>p.id)]:[];
   function buildOptions(parentId, depth){
     let html='';
-    projects.filter(p=>p.parentId===parentId).forEach(p=>{
+    activeProjects().filter(p=>p.parentId===parentId).forEach(p=>{
       if(excludeIds.includes(p.id)) return;
       const indent='　'.repeat(depth);
       const icon=getProjDisplay(p.id).icon;
