@@ -934,7 +934,7 @@ function getNotionSyncConfig(){
 }
 
 function normalizeNotionId(value){ return String(value||'').replace(/-/g,'').toLowerCase(); }
-function isArchivedProject(p){ return !!p&&(p.notionArchived===true||String(p.notionStage||'').toLowerCase()==='archived'); }
+function isArchivedProject(p){ return !!p&&(p.notionArchived===true||p.notionHidden===true||String(p.notionStage||'').toLowerCase()==='archived'); }
 function activeProjects(){ return projects.filter(p=>!isArchivedProject(p)); }
 function esc(value){
   return String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
@@ -1089,6 +1089,7 @@ function mergeNotionData(payload,{preservePmOnly=false}={}){
       local.notionStage=remote.stage||'';
       local.notionType=remote.type||'';
       local.notionArchived=String(remote.stage||'').toLowerCase()==='archived'||remote.archived===true;
+      local.notionHidden=false;
     }else{
       local={id:nextProjId++,name:remote.name,icon:remote.type==='Category'?'📁':ICONS[index%ICONS.length],color:COLORS[index%COLORS.length],desc:'',parentId:null,notionId:remote.notionId,notionUrl:remote.notionUrl,notionStage:remote.stage||'',notionType:remote.type||'',notionArchived:String(remote.stage||'').toLowerCase()==='archived'||remote.archived===true};
       projects.push(local);
@@ -1160,6 +1161,10 @@ function mergeNotionData(payload,{preservePmOnly=false}={}){
     if(p.notionId&&!incomingProjectIds.has(normalizeNotionId(p.notionId))){
       p.notionArchived=true;
       p.notionStage='Archived';
+    }else if(!p.notionId){
+      // Notion Projects DB is the visible directory source of truth. Keep old
+      // PM-only folders and their task links intact, but hide them by default.
+      p.notionHidden=true;
     }
   });
   if(selProjId!==null&&isArchivedProject(projects.find(p=>p.id===selProjId)))selProjId=null;
