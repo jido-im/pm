@@ -620,7 +620,7 @@ body{font-family:'Pretendard',-apple-system,sans-serif;background:#f2f1ed;color:
     <div class="logo"><span class="logo-jido">jido.<em style="color:var(--blue);font-style:normal">pm</em></span></div>
     <div class="sync-bar">
       <div class="sync-pill"><span class="dot" id="sync-dot"></span><span id="sync-text">로그인 필요</span></div>
-      <div class="sync-pill"><span class="dot" id="notion-write-dot"></span><span id="notion-write-text">Notion 읽기 전용</span></div>
+      <div class="sync-pill"><span class="dot" id="notion-write-dot"></span><span id="notion-write-text">Notion · Google 로그인 필요</span></div>
       <button class="bsm" id="btn-notion-sync" onclick="syncFromNotion()" title="Notion Projects와 Tasks 가져오기">Notion 동기화</button>
       <button class="bsm pri" id="btn-signin" onclick="signIn()">Google 로그인</button>
       <button class="bsm" id="btn-migrate" onclick="migrateToTasksCalendar()" style="display:none" title="기존 일정을 Tasks 캘린더로 이전">📦 Tasks로 이전</button>
@@ -866,7 +866,7 @@ body{font-family:'Pretendard',-apple-system,sans-serif;background:#f2f1ed;color:
 
 <script>
 const CLIENT_ID='1029477374585-tjj1u15otjiu43jdsa7ccn1ntovihbue.apps.googleusercontent.com';
-const SCOPES='https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/calendar';
+const SCOPES='openid email https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/calendar';
 const FILE_NAME='jido-pm-v3.json';
 const NOTION_SYNC_INTERVAL=15*60*1000;
 const ICONS=['📁','🎨','💻','🚀','📱','🌐','✏️','🔧','📊','📝','🎯','💡','🔬','🎵','📷','🏗️'];
@@ -926,11 +926,11 @@ let notionKnownTaskIds=new Set();
 const NOTION_SYNC_URL='https://jido-pm-notion.jisan-c50.workers.dev';
 try{ localStorage.removeItem('jido_notion_sync_token'); }catch(e){}
 
+let driveReady=false, refreshTimer, restoring=false;
+try{sessionStorage.removeItem('jido_notion_sync_token');}catch{}
 function getNotionSyncConfig(){
-  return {
-    url:(localStorage.getItem('jido_notion_sync_url')||NOTION_SYNC_URL).replace(/\/$/,''),
-    token:sessionStorage.getItem('jido_notion_sync_token')||''
-  };
+  // Never forward a Google credential to a user-configurable endpoint.
+  return {url:NOTION_SYNC_URL, token:driveReady && isTokenValid()?accessToken:null};
 }
 
 function normalizeNotionId(value){ return String(value||'').replace(/-/g,'').toLowerCase(); }
@@ -997,7 +997,9 @@ function taskDepth(t){let d=0,current=t,seen=new Set();while(current?.parentId&&
 
 async function notionWriteRequest(entity,notionId,data,action='upsert'){
   const {url,token}=getNotionSyncConfig();
+  if(!token)throw Error('Google 재로그인 필요');
   const response=await fetch(url+'/api/notion/write',{
+    redirect:'error',
     method:'POST',
     headers:{'Authorization':'Bearer '+token,'Content-Type':'application/json'},
     body:JSON.stringify({entity,action,notionId:notionId||'',data})
@@ -1171,6 +1173,12 @@ function mergeNotionData(payload,{preservePmOnly=false}={}){
 }
 
 async function syncFromNotion({silent=false}={}){
+  if(notionMerging||notionWriteInFlight)return;
+  const {url,token}=getNotionSyncConfig();
+  if(!token){
+    if(!silent){if(!isTokenValid())signIn();else showToast('Drive 연결을 먼저 확인해 주세요');}
+    return;
+  }
   if(notionReady&&hasPendingNotionChanges()){
     await flushNotionWrites();
     if(hasPendingNotionChanges()){
@@ -1178,48 +1186,35 @@ async function syncFromNotion({silent=false}={}){
       return;
     }
   }
-  let {url,token}=getNotionSyncConfig();
-  if(!url){
-    if(silent) return;
-    url=prompt('Notion Worker 주소를 입력해주세요. (예: https://jido-pm-notion.workers.dev)')?.trim().replace(/\/$/,'')||'';
-    if(!url) return;
-    localStorage.setItem('jido_notion_sync_url',url);
-  }
-  if(!token){
-    if(silent) return;
-    token=prompt('Cloudflare에 설정한 SYNC_TOKEN을 입력해주세요.')?.trim()||'';
-    if(!token) return;
-    sessionStorage.setItem('jido_notion_sync_token',token);
-  }
   const btn=document.getElementById('btn-notion-sync');
   if(btn) btn.disabled=true;
   setSyncStatus('syncing','Notion 동기화 중...');
   notionMerging=true;
   try{
     const headers=token?{'Authorization':'Bearer '+token}:{};
-    const response=await fetch(url+'/api/notion/sync',{headers});
+    const response=await fetch(url+'/api/notion/sync',{headers,redirect:'error',cache:'no-store'});
     const payload=await response.json().catch(()=>({}));
-    if(!response.ok) throw new Error(payload.error||'Notion 동기화 실패');
+    if(token!==accessToken||!driveReady)return;
+    if(response.status===401)throw Error('Google 재로그인 필요');
+    if(!response.ok||!Array.isArray(payload.projects)||!Array.isArray(payload.tasks))throw Error('Notion 동기화 실패');
+    if(notionReady&&hasPendingNotionChanges()){setTimeout(scheduleNotionWrite,0);return;}
     const before=JSON.stringify({projects,tasks});
     pushUndo();
     const firstBidirectionalMigration=!localStorage.getItem('jido_bidi_migrated');
     mergeNotionData(payload,{preservePmOnly:firstBidirectionalMigration});
     const changed=before!==JSON.stringify({projects,tasks});
     if(!changed) undoStack.pop();
-    if(changed){ saveLocal(); scheduleSave(); renderAll(); }
+    if(changed){ saveLocal(); clearTimeout(syncTimeout);syncTimeout=setTimeout(saveToDrive,500); renderAll(); }
     notionReady=true;
     captureNotionBaseline();
     setNotionWriteStatus('ok','Notion 양방향 연결됨');
-    if(firstBidirectionalMigration){
-      notionForceInitialUpload=true;
-      notionMerging=false;
-      await flushNotionWrites();
-    }
+    // Capture existing PM-only records without uploading sample or unchanged data.
+    localStorage.setItem('jido_bidi_migrated','1');
     const syncedTime=new Date(payload.syncedAt||Date.now()).toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit'});
     setSyncStatus('ok',`Notion 동기화 ${syncedTime}`);
     if(!silent) showToast(`Notion: 프로젝트 ${payload.projects.length}개, 작업 ${payload.tasks.length}개`);
   }catch(error){
-    setSyncStatus('err','Notion 오류');
+    setNotionWriteStatus('err',error.message==='Google 재로그인 필요'?error.message:'Notion 재시도 필요');
     if(!silent) showToast(error.message||'Notion 동기화 실패');
   }finally{
     notionMerging=false;
@@ -1243,28 +1238,10 @@ function isTokenValid(){
   var s=document.createElement('script');
   s.src='https://accounts.google.com/gsi/client';
   s.onload=function(){
+    if(restoring||isTokenValid())return;
     // Auto sign-in: silently request token using stored hint
     const hint=localStorage.getItem('jido_login_hint');
     if(!hint) return;
-    // Use One Tap credential to get access token silently
-    google.accounts.id.initialize({
-      client_id: CLIENT_ID,
-      auto_select: true,
-      callback: async(credRes)=>{
-        if(!credRes.credential) return;
-        // Exchange id_token for access token via token client
-        _tokenClient=google.accounts.oauth2.initTokenClient({
-          client_id:CLIENT_ID, scope:SCOPES,
-          login_hint:hint,
-          prompt:'',
-          callback:async(res)=>{
-            if(res.error||!res.access_token) return;
-            await _onSignedIn(res.access_token);
-          }
-        });
-        _tokenClient.requestAccessToken();
-      }
-    });
     // Also try silent token request directly
     _tokenClient=google.accounts.oauth2.initTokenClient({
       client_id:CLIENT_ID, scope:SCOPES,
@@ -1280,22 +1257,32 @@ function isTokenValid(){
   document.head.appendChild(s);
 })();
 let _tokenClient=null;
-async function _onSignedIn(token){
+async function _onSignedIn(token,expiry=Date.now()+55*60000){
   // OAuth 팝업이 닫히며 남은 클릭이 위클리 빈칸으로 전달되지 않도록 잠시 생성 잠금
   window._weeklyCreateBlockedUntil=Date.now()+5000;
+  if(!token)return;
+  const info=await fetch('https://www.googleapis.com/oauth2/v3/userinfo',{headers:{Authorization:'Bearer '+token}}).then(r=>r.json()).catch(()=>null);
+  const owner=info?.email_verified && await fetch(NOTION_SYNC_URL+'/api/notion/session',{
+    headers:{Authorization:'Bearer '+token},redirect:'error',cache:'no-store'
+  }).then(r=>r.status===204).catch(()=>false);
+  if(!owner){
+    setSyncStatus('err','업무 계정으로 재로그인 필요');showToast('PM에 연결된 Google 계정으로 로그인해주세요.');return;
+  }
+  localStorage.setItem('jido_login_hint',info.email);
   accessToken=token;
-  tokenExpiry=Date.now() + 55*60*1000; // 55분 (토큰 유효기간 60분)
+  tokenExpiry=expiry; // 55분 (토큰 유효기간 60분)
   sessionStorage.setItem('jido_token',token);
   sessionStorage.setItem('jido_token_expiry',String(tokenExpiry));
   document.getElementById('btn-signin').style.display='none';
   document.getElementById('btn-signout').style.display='';
   document.getElementById('btn-migrate').style.display='';
   setSyncStatus('syncing','동기화 중...');
-  await loadFromDrive();
+  driveReady=await loadFromDrive();
+  if(driveReady)startNotionAutoSync();
   await fetchGcalEvents();
   window._weeklyCreateBlockedUntil=Date.now()+1200;
   // Auto-refresh token every 45 min (token lasts 60 min)
-  setTimeout(()=>_refreshToken(),45*60*1000);
+  clearTimeout(refreshTimer);refreshTimer=setTimeout(_refreshToken,Math.max(1000,tokenExpiry-Date.now()-10*60000));
 }
 function _refreshToken(){
   const hint=localStorage.getItem('jido_login_hint');
@@ -1303,8 +1290,16 @@ function _refreshToken(){
   const client=google.accounts.oauth2.initTokenClient({
     client_id:CLIENT_ID, scope:SCOPES,
     login_hint:hint, prompt:'',
-    callback:(res)=>{
-      if(res.access_token){ accessToken=res.access_token; setSyncStatus('ok','동기화 완료'); fetchGcalEvents({force:true,quiet:true}); setTimeout(()=>_refreshToken(),45*60*1000); }
+    callback:async(res)=>{
+      if(res.access_token&&accessToken&&localStorage.getItem('jido_login_hint')===hint){
+        const ok=await fetch(NOTION_SYNC_URL+'/api/notion/session',{headers:{Authorization:'Bearer '+res.access_token},redirect:'error',cache:'no-store'}).then(r=>r.status===204).catch(()=>false);
+        if(!ok||!accessToken)return;
+        accessToken=res.access_token;tokenExpiry=Date.now()+55*60000;
+        sessionStorage.setItem('jido_token',accessToken);
+        sessionStorage.setItem('jido_token_expiry',String(tokenExpiry));
+        syncFromNotion({silent:true});fetchGcalEvents({force:true,quiet:true});
+        clearTimeout(refreshTimer);refreshTimer=setTimeout(_refreshToken,45*60000);
+      }
     }
   });
   client.requestAccessToken();
@@ -1314,15 +1309,13 @@ function signIn(){
   window._weeklyCreateBlockedUntil=Date.now()+10000;
   google.accounts.oauth2.initTokenClient({client_id:CLIENT_ID,scope:SCOPES,callback:async(res)=>{
     if(res.error){showToast('로그인 실패');return;}
-    // Save email hint for auto-restore
-    try{
-      const info=await(await fetch('https://www.googleapis.com/oauth2/v3/userinfo',{headers:{Authorization:'Bearer '+res.access_token}})).json();
-      if(info.email) localStorage.setItem('jido_login_hint',info.email);
-    }catch(e){}
     await _onSignedIn(res.access_token);
   }}).requestAccessToken();
 }
-function signOut(){accessToken=null;driveFileId=null;sessionStorage.removeItem('jido_token');localStorage.removeItem('jido_login_hint');document.getElementById('btn-signin').style.display='';document.getElementById('btn-signout').style.display='none';document.getElementById('btn-migrate').style.display='none';setSyncStatus('','로그인 필요');showToast('로그아웃');}
+function signOut(){
+  driveReady=false;notionReady=false;clearInterval(notionSyncTimer);clearTimeout(refreshTimer);clearTimeout(notionWriteTimer);
+  setNotionWriteStatus('','Notion · Google 로그인 필요');
+  sessionStorage.removeItem('jido_token_expiry');accessToken=null;driveFileId=null;sessionStorage.removeItem('jido_token');localStorage.removeItem('jido_login_hint');document.getElementById('btn-signin').style.display='';document.getElementById('btn-signout').style.display='none';document.getElementById('btn-migrate').style.display='none';setSyncStatus('','로그인 필요');showToast('로그아웃');}
 function visibleCalendarRange(){
   const starts=[new Date(calYear,calMonth,1),new Date(dailyDate),new Date(monthlyYear,monthlyMonth,1),getWeekDates()[0]];
   const ends=[new Date(calYear,calMonth+1,0,23,59,59),new Date(dailyDate),new Date(monthlyYear,monthlyMonth+1,0,23,59,59),getWeekDates()[6]];
@@ -1402,23 +1395,29 @@ async function loadFromDrive(){
   try{
     const driveCheck=await fetch(`https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name='${FILE_NAME}'&fields=files(id)`,{headers:{Authorization:'Bearer '+accessToken}});
     if(driveCheck.status===401){ setSyncStatus('err','재로그인 필요'); showToast('로그인이 만료됐어요.'); return; }
+    if(!driveCheck.ok)throw Error('Drive');
     const r=driveCheck;
     const d=await r.json();
     if(d.files&&d.files.length>0){
       driveFileId=d.files[0].id;
       const driveData=await(await fetch(`https://www.googleapis.com/drive/v3/files/${driveFileId}?alt=media`,{headers:{Authorization:'Bearer '+accessToken}})).json();
+      if(!Array.isArray(driveData.projects)||!Array.isArray(driveData.tasks))throw Error('Drive');
       // localStorage와 타임스탬프 비교 — 더 최신인 것 사용
       let localData=null;
       try{ const raw=localStorage.getItem('jido_v3'); if(raw) localData=JSON.parse(raw); }catch(e){}
       const driveTs=driveData._ts||0;
       const localTs=localData?._ts||0;
-      if(localTs > driveTs){
+      if(localTs>driveTs && localData?.projects?.some(p=>p.notionId) &&
+          driveData.projects.every(p=>!p.notionId||localData.projects.some(q=>q.notionId===p.notionId)) &&
+          driveData.tasks.every(t=>!t.notionId||localData.tasks.some(q=>q.notionId===t.notionId)) &&
+          (driveData.timeLogs||[]).every(t=>localData.timeLogs?.some(q=>q.id===t.id))){
         // localStorage가 더 최신 → Drive에 업로드
         setSyncStatus('syncing','로컬 데이터 업로드 중...');
         await saveToDrive();
         setSyncStatus('ok','동기화 완료');
         showToast('최신 데이터로 동기화 완료');
       } else {
+        if(localTs>driveTs && localData) localStorage.setItem('jido_v3_before_sync',JSON.stringify(localData));
         // Drive가 더 최신 또는 동일 → Drive 데이터 사용
         projects=driveData.projects||projects;
         tasks=driveData.tasks||tasks;
@@ -1430,12 +1429,16 @@ async function loadFromDrive(){
         setSyncStatus('ok','동기화 완료');
         showToast('불러오기 완료');
       }
-    } else {await saveToDrive();setSyncStatus('ok','준비 완료');}
+    } else {
+      if(!localStorage.getItem('jido_v3')){projects=[];tasks=[];timeLogs=[];}
+      setSyncStatus('ok','준비 완료');
+    }
+    renderAll();return true;
   }catch(e){setSyncStatus('err','오류');showToast('불러오기 실패');}
   renderAll();
 }
 async function saveToDrive(){
-  if(!accessToken)return;
+  if(!accessToken||(!driveReady&&!driveFileId))return;
   setSyncStatus('syncing','저장 중...');
   try{
     const content=JSON.stringify({projects,tasks,timeLogs,nextTaskId,nextProjId,nextLogId,_ts:Date.now()});
@@ -4464,13 +4467,13 @@ function deleteProject(){
 
 // ── Init ──────────────────────────────────────────────────
 window.addEventListener('resize',()=>requestAnimationFrame(()=>{renderDependencyLines();renderWeeklyDependencyLines();}));
-loadLocal();renderAll();startNotionAutoSync();
+loadLocal();renderAll();
 dailyDate=new Date();
 document.getElementById('global-directory-filter').style.display='flex';
 // 페이지 닫기/새로고침 전 즉시 저장
 window.addEventListener('beforeunload',()=>{
-  saveLocal();
-  if(accessToken&&syncTimeout){ clearTimeout(syncTimeout); saveToDrive(); }
+  if(driveReady&&syncTimeout)saveLocal();
+  if(driveReady&&accessToken&&syncTimeout){ clearTimeout(syncTimeout); saveToDrive(); }
 });
 if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
 // Auto-restore session from sessionStorage
@@ -4485,13 +4488,9 @@ if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js').catc
     return;
   }
   if(accessToken && isTokenValid()){
-    window._weeklyCreateBlockedUntil=Date.now()+5000;
-    document.getElementById('btn-signin').style.display='none';
-    document.getElementById('btn-signout').style.display='';
-    setSyncStatus('syncing','동기화 중...');
-    await loadFromDrive();
-    await fetchGcalEvents();
-    window._weeklyCreateBlockedUntil=Date.now()+1200;
+    const restored=accessToken;
+    accessToken=null;
+    restoring=true;try{await _onSignedIn(restored,tokenExpiry);}finally{restoring=false;}
     renderAll();
   }
 })();
